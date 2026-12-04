@@ -415,7 +415,13 @@ async def get_shopping_list(list_id: str, include_checked: bool = False) -> dict
 @mcp.tool(annotations=WRITE)
 async def add_shopping_items(list_id: str, items: list[str]) -> dict[str, Any]:
     """Add free-text items ("2 lemons", "olive oil") to a shopping list."""
-    payload = [{"shoppingListId": list_id, "note": text.strip(), "checked": False} for text in items if text.strip()]
+    # quantity 0: the amount is part of the free text; without it Mealie defaults to 1 and
+    # shows "1 2 lemons".
+    payload = [
+        {"shoppingListId": list_id, "note": text.strip(), "quantity": 0, "checked": False}
+        for text in items
+        if text.strip()
+    ]
     if not payload:
         raise ValueError("no items given")
     res = await mealie().post("/api/households/shopping/items/create-bulk", payload)
