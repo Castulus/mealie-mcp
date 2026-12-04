@@ -1,17 +1,18 @@
 services:
   mealie-mcp:
-    image: ghcr.io/retr083/mealie-mcp:latest
-    # To build from source instead of pulling the published image:
-    # build: .
+    # Built from this repository's reviewed source instead of pulling a prebuilt image,
+    # so an update only lands after you pull and rebuild on purpose.
+    build: .
+    image: mealie-mcp:local
     container_name: mealie-mcp
     restart: unless-stopped
     env_file: .env
     volumes:
       - ./data:/data
     ports:
-      # Only needed if you expose it via your own reverse proxy (Caddy/NPM/Traefik).
-      # Remove this block if you use the cloudflared service below.
-      - "8000:8000"
+      # Bound to localhost only: Tailscale Funnel (or a reverse proxy on this host) forwards
+      # to it, nothing else on the LAN can reach the server directly.
+      - "127.0.0.1:8000:8000"
 
   # Optional: Cloudflare Tunnel - gives you a public HTTPS hostname with no port forwarding.
   # 1. Cloudflare Zero Trust -> Networks -> Tunnels -> create tunnel, copy the token into .env
