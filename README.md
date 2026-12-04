@@ -11,6 +11,11 @@ Based on [retr083/mealie-mcp](https://github.com/retr083/mealie-mcp) at commit `
   (`add_notes`) and set the source URL.
 - New tool `ensure_organizers` to set up the fixed list of categories and tags.
 - `list_tags_and_categories` returns names and slugs.
+- New tool `view_image` downloads a photo (for example a recipe sent as a mail attachment) and
+  returns it scaled to at most 2000 px, so Claude can read it. JPEG, PNG, WebP and iPhone HEIC.
+  It only fetches https links from `IMAGE_FETCH_HOSTS` (default `cdn.agentmail.to`, comma
+  separated) and follows no redirects, so it can't be used to reach the home network.
+- Shopping list items are sent with quantity 0, so Mealie doesn't show "1 2 lemons".
 - Login lockout is global instead of per IP, because the IP came from a forwarding header that
   any client can set. At most 5 wrong passwords per 5 minutes in total.
 - Only Claude's callback and loopback are allowed as OAuth redirect URIs by default.

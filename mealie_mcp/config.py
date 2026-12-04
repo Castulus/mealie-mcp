@@ -32,7 +32,11 @@ class Settings(BaseSettings):
         "http://127.0.0.1/callback",
     ]
 
-    @field_validator("mcp_allowed_redirect_uris", mode="before")
+    # Hosts view_image may download from. Kept narrow on purpose so the tool can't be used
+    # to reach other machines in the home network.
+    image_fetch_hosts: Annotated[list[str], NoDecode] = ["cdn.agentmail.to"]
+
+    @field_validator("mcp_allowed_redirect_uris", "image_fetch_hosts", mode="before")
     @classmethod
     def _split_csv(cls, v):
         if isinstance(v, str):

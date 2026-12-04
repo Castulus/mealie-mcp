@@ -9,6 +9,8 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "pydantic-settings>=2.7",
     "python-multipart>=0.0.9",
+    "pillow>=11",
+    "pillow-heif>=0.21",
 ]
 
 [project.scripts]

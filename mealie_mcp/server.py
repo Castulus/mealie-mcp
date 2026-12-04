@@ -4,24 +4,31 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
+from urllib.parse import urlsplit
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from typing import Any, Literal
 
+import httpx
 import uvicorn
+from PIL import Image as PILImage, ImageOps, UnidentifiedImageError
+from pillow_heif import register_heif_opener
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .auth import MealieOAuthProvider
 from .config import Settings
 from .mealie import MealieClient, plan_entry, recipe_full, recipe_summary, shopping_item
+
+register_heif_opener()  # iPhone photos (HEIC) as well as JPEG/PNG
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("mealie_mcp")
@@ -374,6 +381,63 @@ async def set_recipe_image(
             f"/api/recipes/{slug}/image", "image", f"image.{extension}", content, _IMAGE_TYPES[extension], {"extension": extension}
         )
     return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
+
+
+# ---------------------------------------------------------------- photos from mail
+
+_MAX_IMAGE_BYTES = 25 * 1024 * 1024
+_MAX_IMAGE_SIDE = 2000
+
+
+def _check_image_url(url: str) -> None:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or host not in settings.image_fetch_hosts:
+        raise ToolError(
+            f"Only https links from {', '.join(settings.image_fetch_hosts)} can be viewed "
+            "(for example an AgentMail attachment downloadUrl)."
+        )
+
+
+def _shrink(raw: bytes) -> bytes:
+    try:
+        img = PILImage.open(io.BytesIO(raw))
+        img = ImageOps.exif_transpose(img)  # phone photos are often stored sideways
+    except (UnidentifiedImageError, OSError) as e:
+        raise ToolError(f"Not a readable image: {e}") from e
+    img = img.convert("RGB")
+    img.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+def _image_http() -> httpx.AsyncClient:
+    # No redirects: a link may only lead to the allowed host itself.
+    return httpx.AsyncClient(timeout=60.0, follow_redirects=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+async def view_image(url: str) -> Image:
+    """Download a photo (e.g. a recipe or cookbook page sent as a mail attachment) and return
+    it so you can read it. Only https links from the allowed hosts work (by default the
+    AgentMail attachment CDN: pass the downloadUrl from get_attachment). JPEG, PNG, WebP and
+    iPhone HEIC are supported; large photos are scaled down. To use a photo as a recipe's
+    picture, pass the same link to set_recipe_image instead."""
+    _check_image_url(url)
+    async with _image_http() as client:
+        try:
+            async with client.stream("GET", url) as r:
+                if r.status_code != 200:
+                    raise ToolError(f"Download failed: HTTP {r.status_code} (link expired? fetch a fresh downloadUrl)")
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    buf += chunk
+                    if len(buf) > _MAX_IMAGE_BYTES:
+                        raise ToolError("Image is larger than 25 MB")
+        except httpx.HTTPError as e:
+            raise ToolError(f"Download failed: {e.__class__.__name__}: {e}") from e
+    return Image(data=_shrink(bytes(buf)), format="jpeg")
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
