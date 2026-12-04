@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .auth import MealieOAuthProvider
@@ -51,7 +52,9 @@ mcp = MCPServer(
     instructions=(
         "Tools for the user's self-hosted Mealie instance: search and read recipes, import recipes "
         "from URLs, manage shopping lists, and plan meals. Dates are ISO (YYYY-MM-DD). Recipes are "
-        "addressed by slug (preferred) or id."
+        "addressed by slug (preferred) or id. Categories and tags follow a fixed household list: "
+        "call list_tags_and_categories first and reuse the existing names exactly; only create a "
+        "new tag (create_missing_tags=true) when the household rules allow it."
     ),
     auth_server_provider=oauth,
     auth=AuthSettings(
@@ -154,6 +157,73 @@ async def import_recipe_from_url(url: str, include_tags: bool = True) -> dict[st
     return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
 
 
+# ---------------------------------------------------------------- categories and tags
+
+OrganizerKind = Literal["categories", "tags"]
+
+
+async def _organizers(kind: OrganizerKind) -> list[dict[str, Any]]:
+    data = await mealie().get(f"/api/organizers/{kind}", {"perPage": -1})
+    return data.get("items", []) if isinstance(data, dict) else []
+
+
+def _ref(o: dict[str, Any]) -> dict[str, Any]:
+    return {"id": o["id"], "name": o["name"], "slug": o["slug"]}
+
+
+async def _resolve_organizers(kind: OrganizerKind, names: list[str], create_missing: bool) -> list[dict[str, Any]]:
+    """Map names (or slugs) to existing Mealie categories/tags, case-insensitively.
+
+    Unknown names are an error unless create_missing is true, so the household list stays tidy.
+    """
+    existing = await _organizers(kind)
+    by_key: dict[str, dict[str, Any]] = {}
+    for o in existing:
+        by_key[o["name"].casefold()] = o
+        by_key[o["slug"].casefold()] = o
+    out: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for raw in names:
+        name = raw.strip()
+        if not name:
+            continue
+        o = by_key.get(name.casefold())
+        if o is None:
+            if not create_missing:
+                missing.append(name)
+                continue
+            o = await mealie().post(f"/api/organizers/{kind}", {"name": name})
+            by_key[o["name"].casefold()] = o
+            by_key[o["slug"].casefold()] = o
+            log.info("Created %s %r", kind, o["name"])
+        if all(x["id"] != o["id"] for x in out):
+            out.append(_ref(o))
+    if missing:
+        known = sorted({o["name"] for o in existing})
+        hint = " Pass create_missing_tags=true only if the household rules allow a new tag." if kind == "tags" else ""
+        raise ToolError(f"Unknown {kind}: {missing}. Existing {kind}: {known}.{hint}")
+    return out
+
+
+def _notes(notes: list[str]) -> list[dict[str, str]]:
+    return [{"title": "", "text": n.strip()} for n in notes if n.strip()]
+
+
+@mcp.tool(annotations=WRITE)
+async def ensure_organizers(categories: list[str] | None = None, tags: list[str] | None = None) -> dict[str, Any]:
+    """Make sure the given categories and tags exist in Mealie (creates the missing ones).
+    Use this to set up or extend the household's fixed list, not for one-off labels."""
+    before = {k: {o["name"].casefold() for o in await _organizers(k)} for k in ("categories", "tags")}
+    result: dict[str, Any] = {}
+    for kind, names in (("categories", categories or []), ("tags", tags or [])):
+        resolved = await _resolve_organizers(kind, names, create_missing=True)
+        result[kind] = {
+            "created": [o["name"] for o in resolved if o["name"].casefold() not in before[kind]],
+            "already_there": [o["name"] for o in resolved if o["name"].casefold() in before[kind]],
+        }
+    return result
+
+
 @mcp.tool(annotations=WRITE)
 async def create_recipe(
     name: str,
@@ -165,9 +235,18 @@ async def create_recipe(
     cook_time: str | None = None,
     total_time: str | None = None,
     source_url: str | None = None,
+    categories: list[str] | None = None,
+    tags: list[str] | None = None,
+    notes: list[str] | None = None,
+    create_missing_tags: bool = False,
 ) -> dict[str, Any]:
-    """Create a recipe from scratch. Ingredients are free-text lines ("2 cups flour");
-    instructions are one string per step. Times are free text ("20 minutes")."""
+    """Create a recipe from scratch. Ingredients are free-text lines ("200 g Mehl");
+    instructions are one string per step. Times are free text ("20 Minuten").
+    categories and tags are names from list_tags_and_categories (unknown names are rejected;
+    new tags only with create_missing_tags=true, new categories never). notes are free-text notes."""
+    # Resolve first, so a bad category or tag doesn't leave an empty recipe behind.
+    cats = await _resolve_organizers("categories", categories or [], create_missing=False)
+    tag_refs = await _resolve_organizers("tags", tags or [], create_missing=create_missing_tags)
     slug = await mealie().post("/api/recipes", {"name": name})
     patch: dict[str, Any] = {
         "description": description,
@@ -184,6 +263,12 @@ async def create_recipe(
         patch["totalTime"] = total_time
     if source_url:
         patch["orgURL"] = source_url
+    if cats:
+        patch["recipeCategory"] = cats
+    if tag_refs:
+        patch["tags"] = tag_refs
+    if notes:
+        patch["notes"] = _notes(notes)
     return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
 
 
@@ -199,10 +284,45 @@ async def update_recipe(
     cook_time: str | None = None,
     total_time: str | None = None,
     rating: int | None = None,
+    source_url: str | None = None,
+    categories: list[str] | None = None,
+    tags: list[str] | None = None,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    notes: list[str] | None = None,
+    add_notes: list[str] | None = None,
+    create_missing_tags: bool = False,
 ) -> dict[str, Any]:
-    """Update parts of a recipe. Only the fields you pass are changed; ingredients/instructions
-    replace the whole list when given."""
+    """Update parts of a recipe. Only the fields you pass are changed; ingredients, instructions,
+    categories, tags and notes replace the whole list when given. Use add_tags/remove_tags to
+    change single tags (e.g. remove "Noch nicht gekocht", add "Familienliebling") and add_notes
+    to append notes without touching existing ones."""
     patch: dict[str, Any] = {}
+    current: dict[str, Any] | None = None
+    if add_tags or remove_tags or add_notes:
+        current = await mealie().get(f"/api/recipes/{slug}")
+    if categories is not None:
+        patch["recipeCategory"] = await _resolve_organizers("categories", categories, create_missing=False)
+    if tags is not None or add_tags or remove_tags:
+        if tags is not None:
+            tag_refs = await _resolve_organizers("tags", tags, create_missing=create_missing_tags)
+        else:
+            tag_refs = [_ref(t) for t in (current or {}).get("tags") or []]
+        if add_tags:
+            for t in await _resolve_organizers("tags", add_tags, create_missing=create_missing_tags):
+                if all(x["id"] != t["id"] for x in tag_refs):
+                    tag_refs.append(t)
+        if remove_tags:
+            drop = {n.strip().casefold() for n in remove_tags}
+            tag_refs = [t for t in tag_refs if t["name"].casefold() not in drop and t["slug"].casefold() not in drop]
+        patch["tags"] = tag_refs
+    if notes is not None or add_notes:
+        new_notes = _notes(notes) if notes is not None else [
+            {"title": n.get("title") or "", "text": n.get("text") or ""} for n in (current or {}).get("notes") or []
+        ]
+        patch["notes"] = new_notes + _notes(add_notes or [])
+    if source_url is not None:
+        patch["orgURL"] = source_url
     if name is not None:
         patch["name"] = name
     if description is not None:
@@ -264,13 +384,12 @@ async def delete_recipe(slug: str) -> str:
 
 
 @mcp.tool(annotations=READ)
-async def list_tags_and_categories() -> dict[str, list[str]]:
-    """List all tag and category slugs (usable as filters in search_recipes)."""
-    tags = await mealie().get("/api/organizers/tags", {"perPage": -1})
-    cats = await mealie().get("/api/organizers/categories", {"perPage": -1})
+async def list_tags_and_categories() -> dict[str, list[dict[str, str]]]:
+    """List all categories and tags with name and slug. Use the names when creating or updating
+    recipes, the slugs as filters in search_recipes."""
     return {
-        "tags": sorted(t["slug"] for t in tags.get("items", [])),
-        "categories": sorted(c["slug"] for c in cats.get("items", [])),
+        "categories": sorted(({"name": c["name"], "slug": c["slug"]} for c in await _organizers("categories")), key=lambda o: o["name"]),
+        "tags": sorted(({"name": t["name"], "slug": t["slug"]} for t in await _organizers("tags")), key=lambda o: o["name"]),
     }
 
 

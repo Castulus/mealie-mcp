@@ -22,12 +22,12 @@ class Settings(BaseSettings):
     mcp_scope: str = "mealie"
     # Redirect URIs a dynamically-registered client may use. Claude's hosted surfaces
     # (web/desktop/mobile) use the claude.ai callback; Claude Code uses a loopback
-    # redirect on a random port (port is ignored when matching). Muse (Meta AI) uses
-    # the agent.meta.ai callback. Set via env as a comma-separated list (NoDecode stops
-    # pydantic-settings from demanding JSON, which made a plain URL crash startup).
+    # redirect on a random port (port is ignored when matching). Other AI clients are left
+    # out on purpose; add them via env if you need them. Set via env as a comma-separated
+    # list (NoDecode stops pydantic-settings from demanding JSON, which made a plain URL
+    # crash startup).
     mcp_allowed_redirect_uris: Annotated[list[str], NoDecode] = [
         "https://claude.ai/api/mcp/auth_callback",
-        "https://agent.meta.ai/api/hatch/oauth/callback",
         "http://localhost/callback",
         "http://127.0.0.1/callback",
     ]

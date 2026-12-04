@@ -1,5 +1,23 @@
 # mealie-mcp
 
+## Changes in this fork
+
+Based on [retr083/mealie-mcp](https://github.com/retr083/mealie-mcp) at commit `5d97372`, reviewed before use.
+
+- `create_recipe` and `update_recipe` set categories, tags and notes. Names are matched against
+  Mealie's existing categories and tags; unknown ones are rejected so the household list stays
+  tidy. New tags only with `create_missing_tags=true`, new categories only via `ensure_organizers`.
+- `update_recipe` can add or remove single tags (`add_tags`, `remove_tags`), append notes
+  (`add_notes`) and set the source URL.
+- New tool `ensure_organizers` to set up the fixed list of categories and tags.
+- `list_tags_and_categories` returns names and slugs.
+- Login lockout is global instead of per IP, because the IP came from a forwarding header that
+  any client can set. At most 5 wrong passwords per 5 minutes in total.
+- Only Claude's callback and loopback are allowed as OAuth redirect URIs by default.
+- `docker-compose.yml` builds from this source instead of pulling `:latest`, and publishes the
+  port on `127.0.0.1` only.
+
+
 A remote MCP server for [Mealie](https://mealie.io) that you can add to Claude as a **custom connector** — including the Claude mobile app — without any third-party auth service.
 
 - **Streamable HTTP** transport at `/mcp` (what Claude's connectors require)

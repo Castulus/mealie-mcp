@@ -149,20 +149,28 @@ class MealieOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         return f"{self.settings.public_base}/login?state={login_state}"
 
     def _client_ip(self, request: Request) -> str:
+        # For log lines only. Forwarding headers can be set by any client, so they must not
+        # decide anything security-relevant (see _LOCK_KEY).
         fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
         if fwd:
             return fwd.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
 
+    # The login lockout is global rather than per IP: behind a tunnel every request comes from
+    # the same proxy address, and a per-IP key taken from X-Forwarded-For could be rotated by an
+    # attacker to get unlimited guesses. Global means at most MAX_FAILED_LOGINS guesses per
+    # LOCKOUT_SECONDS in total; already connected clients keep working during a lockout.
+    _LOCK_KEY = "*"
+
     def _locked_out(self, ip: str) -> bool:
-        count, until = self._failed_logins.get(ip, (0, 0.0))
+        count, until = self._failed_logins.get(self._LOCK_KEY, (0, 0.0))
         return count >= MAX_FAILED_LOGINS and until > time.time()
 
     def _record_failure(self, ip: str) -> None:
-        count, _ = self._failed_logins.get(ip, (0, 0.0))
+        count, _ = self._failed_logins.get(self._LOCK_KEY, (0, 0.0))
         count += 1
         lock_until = time.time() + LOCKOUT_SECONDS if count >= MAX_FAILED_LOGINS else 0.0
-        self._failed_logins[ip] = (count, lock_until)
+        self._failed_logins[self._LOCK_KEY] = (count, lock_until)
 
     def login_page(self, request: Request, error: str | None = None) -> Response:
         self._prune()
@@ -210,7 +218,7 @@ class MealieOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             request.scope["query_string"] = f"state={state}".encode()
             return self.login_page(request, error="Wrong password.")
 
-        self._failed_logins.pop(ip, None)
+        self._failed_logins.pop(self._LOCK_KEY, None)
         del self.pending[state]
         code = secrets.token_urlsafe(32)
         self.auth_codes[code] = AuthorizationCode(
